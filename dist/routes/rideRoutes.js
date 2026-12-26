@@ -34,6 +34,12 @@ router.get('/:id', rideController_1.getRideById);
 router.put('/:id/accept', rideController_1.acceptRide);
 router.post('/:id/accept', rideController_1.acceptRide);
 router.post('/:id/accepted', rideController_1.acceptRide);
+// Fare negotiation — driver's response to a negotiated ride (accept at the
+// passenger's proposed fare, or counter with a bounded amount), and the
+// passenger picking a specific counter-offer.
+router.post('/:id/offers', rideController_1.submitRideOffer);
+router.get('/:id/offers', rideController_1.getRideOffers);
+router.post('/:id/offers/:offerId/accept', rideController_1.acceptRideOffer);
 // Driver arrived at pickup — POST (Flutter fire-and-forget)
 router.post('/:id/arrive', rideController_1.arriveRide);
 router.post('/:id/arrived', rideController_1.arriveRide);

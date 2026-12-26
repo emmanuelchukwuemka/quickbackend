@@ -15,6 +15,8 @@ class Ride {
     ride_type;
     payment_method;
     final_fare;
+    proposed_fare;
+    negotiation_status;
     distanceKm;
     pickup;
     dropoff;
@@ -36,6 +38,8 @@ class Ride {
         this.ride_type = data.ride_type || 'standard';
         this.payment_method = data.payment_method || 'cash';
         this.final_fare = data.final_fare ?? 0;
+        this.proposed_fare = data.proposed_fare ?? null;
+        this.negotiation_status = data.negotiation_status ?? null;
         this.distanceKm = data.distanceKm ?? 0;
         this.pickup = data.pickup;
         this.dropoff = data.dropoff;
@@ -62,6 +66,8 @@ class Ride {
             ride_type: this.ride_type || 'standard',
             payment_method: this.payment_method || 'cash',
             final_fare: this.final_fare ?? 0,
+            proposed_fare: this.proposed_fare ?? null,
+            negotiation_status: this.negotiation_status ?? null,
             distanceKm: this.distanceKm ?? 0,
             pickup_lat: pickupCoords[1] ?? 0,
             pickup_lng: pickupCoords[0] ?? 0,
@@ -88,6 +94,8 @@ class Ride {
             ride_type: row.ride_type,
             payment_method: row.payment_method,
             final_fare: Number(row.final_fare),
+            proposed_fare: row.proposed_fare === null || row.proposed_fare === undefined ? null : Number(row.proposed_fare),
+            negotiation_status: row.negotiation_status ?? null,
             distanceKm: Number(row.distanceKm),
             pickup: {
                 type: 'Point',
@@ -139,6 +147,14 @@ class Ride {
         values.push(id);
         await (0, db_1.query)(`UPDATE rides SET ${set} WHERE id = $${values.length}`, values);
         return Ride.findById(id);
+    }
+    // Atomically transitions searching -> accepted, guarded by the WHERE
+    // status='searching' clause so two drivers racing to accept (or a driver
+    // accepting while a negotiated offer is also being accepted) can only
+    // ever have one of them actually win.
+    static async acceptIfSearching(id, driverRef, finalFare) {
+        const result = await (0, db_1.query)(`UPDATE rides SET driver_ref = $1, status = 'accepted', accepted_at = $2, final_fare = $3 WHERE id = $4 AND status = 'searching'`, [driverRef, new Date(), finalFare, id]);
+        return (result.rowCount ?? 0) > 0;
     }
     static async deleteMany(condition = {}) {
         const { clause, values } = (0, queryHelper_1.buildWhere)(condition);

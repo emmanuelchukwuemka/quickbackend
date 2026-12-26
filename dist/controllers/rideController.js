@@ -3,8 +3,9 @@ var __importDefault = (this && this.__importDefault) || function (mod) {
     return (mod && mod.__esModule) ? mod : { "default": mod };
 };
 Object.defineProperty(exports, "__esModule", { value: true });
-exports.getDriverRideHistory = exports.getUserRideHistory = exports.cancelRide = exports.rateRide = exports.completeRide = exports.startRide = exports.acceptRide = exports.requestRide = exports.arriveRide = exports.getRideById = void 0;
+exports.getDriverRideHistory = exports.getUserRideHistory = exports.cancelRide = exports.rateRide = exports.completeRide = exports.startRide = exports.acceptRideOffer = exports.getRideOffers = exports.submitRideOffer = exports.acceptRide = exports.requestRide = exports.arriveRide = exports.getRideById = void 0;
 const Ride_1 = __importDefault(require("../models/Ride"));
+const RideOffer_1 = __importDefault(require("../models/RideOffer"));
 const Driver_1 = __importDefault(require("../models/Driver"));
 const User_1 = __importDefault(require("../models/User"));
 const FareSettings_1 = __importDefault(require("../models/FareSettings"));
@@ -159,6 +160,18 @@ const requestRide = async (req, res) => {
             ridePayload.time = String(routeMetrics.estimatedMinutes);
         }
         ridePayload.final_fare = await (0, fare_1.calculateRideFare)(ridePayload.distanceKm, ridePayload.ride_type);
+        // Optional inDrive-style fare negotiation: passenger proposes a fare
+        // below the calculated one; drivers then accept it outright or
+        // counter (see submitRideOffer/acceptRideOffer below). Ordinary
+        // requests that don't send proposed_fare are untouched.
+        if (req.body.proposed_fare !== undefined && req.body.proposed_fare !== null) {
+            const proposedFare = Number(req.body.proposed_fare);
+            if (!(0, fare_1.isProposedFareValid)(proposedFare, ridePayload.final_fare)) {
+                return res.status(400).json({ message: `Proposed fare must be between ${(ridePayload.final_fare * 0.7).toFixed(2)} and ${ridePayload.final_fare.toFixed(2)}.` });
+            }
+            ridePayload.proposed_fare = proposedFare;
+            ridePayload.negotiation_status = 'open';
+        }
         const saveRideAndBroadcast = async (payload) => {
             const ride = new Ride_1.default(payload);
             ride.status = 'searching';
@@ -270,9 +283,16 @@ const acceptRide = async (req, res) => {
                 }
             }
         }
-        const ride = await Ride_1.default.findByIdAndUpdate(id, { driver_ref, status: 'accepted', accepted_at: new Date() }, { new: true });
-        if (!ride)
+        const existingRide = await Ride_1.default.findById(id);
+        if (!existingRide)
             return res.status(404).json({ message: 'Ride not found' });
+        // Guarded against two drivers accepting the same ride at once - only
+        // the first UPDATE that still finds status='searching' takes effect.
+        const won = await Ride_1.default.acceptIfSearching(id, driver_ref, existingRide.final_fare);
+        if (!won) {
+            return res.status(409).json({ message: 'This ride was already accepted by another driver.' });
+        }
+        const ride = await Ride_1.default.findById(id);
         try {
             const passengerSocketId = (0, socketManager_1.getUserSocket)(ride.passenger_ref.toString());
             if (passengerSocketId) {
@@ -307,6 +327,123 @@ const acceptRide = async (req, res) => {
     }
 };
 exports.acceptRide = acceptRide;
+// A driver's response to a negotiated ride (one with proposed_fare set).
+// 'accept' agrees to exactly the passenger's proposed amount and finalizes
+// the ride immediately, same as acceptRide. 'counter' proposes a different
+// (bounded) amount instead, which just creates a pending offer the
+// passenger must explicitly pick via acceptRideOffer.
+const submitRideOffer = async (req, res) => {
+    try {
+        const rideId = req.params.id;
+        const driver_ref = req.body.driver_ref || req.body.driver_id;
+        const type = req.body.type;
+        if (!driver_ref) {
+            return res.status(400).json({ message: 'driver_ref is required.' });
+        }
+        const ride = await Ride_1.default.findById(rideId);
+        if (!ride)
+            return res.status(404).json({ message: 'Ride not found' });
+        if (ride.status !== 'searching') {
+            return res.status(409).json({ message: 'This ride is no longer open.' });
+        }
+        if (ride.proposed_fare === null || ride.proposed_fare === undefined) {
+            return res.status(400).json({ message: 'This ride is not open for fare offers.' });
+        }
+        if (type === 'accept') {
+            const won = await Ride_1.default.acceptIfSearching(rideId, driver_ref, ride.proposed_fare);
+            if (!won) {
+                return res.status(409).json({ message: 'This ride was already accepted by another driver.' });
+            }
+            const finalRide = await Ride_1.default.findById(rideId);
+            try {
+                const passengerSocketId = (0, socketManager_1.getUserSocket)(finalRide.passenger_ref.toString());
+                if (passengerSocketId) {
+                    (0, socketManager_1.getIO)().to(passengerSocketId).emit('ride_accepted', { ride: { ...finalRide, _id: finalRide.id }, driver_ref });
+                }
+            }
+            catch (socketErr) {
+                console.warn('[Socket] Could not emit ride_accepted:', socketErr);
+            }
+            return res.json({ ride: { ...finalRide, _id: finalRide.id } });
+        }
+        if (type === 'counter') {
+            const amount = Number(req.body.amount);
+            if (!(0, fare_1.isCounterFareValid)(amount, ride.proposed_fare, ride.final_fare)) {
+                return res.status(400).json({ message: `Counter offer must be between ${ride.proposed_fare.toFixed(2)} and ${ride.final_fare.toFixed(2)}.` });
+            }
+            const driver = await resolveDriver(driver_ref.toString());
+            const offer = await new RideOffer_1.default({ ride_ref: rideId, driver_ref, type: 'counter', amount }).save();
+            try {
+                const passengerSocketId = (0, socketManager_1.getUserSocket)(ride.passenger_ref.toString());
+                if (passengerSocketId) {
+                    (0, socketManager_1.getIO)().to(passengerSocketId).emit('fare_counter_offer', {
+                        rideId,
+                        offer: { ...offer, _id: offer.id },
+                        driver: driver ? { id: driver.id, display_name: driver.display_name, driver_rating: driver.driver_rating } : null,
+                    });
+                }
+            }
+            catch (socketErr) {
+                console.warn('[Socket] Could not emit fare_counter_offer:', socketErr);
+            }
+            return res.status(201).json({ offer: { ...offer, _id: offer.id } });
+        }
+        return res.status(400).json({ message: "type must be 'accept' or 'counter'." });
+    }
+    catch (error) {
+        res.status(500).json({ message: error.message });
+    }
+};
+exports.submitRideOffer = submitRideOffer;
+const getRideOffers = async (req, res) => {
+    try {
+        const offers = await RideOffer_1.default.find({ ride_ref: req.params.id, status: 'pending' });
+        res.json(offers.map((o) => ({ ...o, _id: o.id })));
+    }
+    catch (error) {
+        res.status(500).json({ message: error.message });
+    }
+};
+exports.getRideOffers = getRideOffers;
+// Passenger picks a specific driver's counter-offer. The ride-level atomic
+// guard is the real lock (same acceptIfSearching used everywhere else) -
+// the offer row's own status is just bookkeeping on top of that, so a
+// passenger double-tapping two different counter-offers can still only
+// ever actually win one.
+const acceptRideOffer = async (req, res) => {
+    try {
+        const rideId = req.params.id;
+        const offerId = req.params.offerId;
+        const offer = await RideOffer_1.default.findById(offerId);
+        if (!offer || offer.ride_ref !== rideId) {
+            return res.status(404).json({ message: 'Offer not found' });
+        }
+        if (offer.status !== 'pending') {
+            return res.status(409).json({ message: 'This offer is no longer available.' });
+        }
+        const won = await Ride_1.default.acceptIfSearching(rideId, offer.driver_ref, offer.amount);
+        if (!won) {
+            return res.status(409).json({ message: 'This ride was already accepted.' });
+        }
+        await RideOffer_1.default.markStatus(offerId, 'accepted');
+        await RideOffer_1.default.rejectOtherPending(rideId, offerId);
+        const finalRide = await Ride_1.default.findById(rideId);
+        try {
+            const driverSocketId = (0, socketManager_1.getDriverSocket)(offer.driver_ref.toString());
+            if (driverSocketId) {
+                (0, socketManager_1.getIO)().to(driverSocketId).emit('ride_accepted', { ride: { ...finalRide, _id: finalRide.id } });
+            }
+        }
+        catch (socketErr) {
+            console.warn('[Socket] Could not emit ride_accepted to driver:', socketErr);
+        }
+        res.json({ ride: { ...finalRide, _id: finalRide.id } });
+    }
+    catch (error) {
+        res.status(500).json({ message: error.message });
+    }
+};
+exports.acceptRideOffer = acceptRideOffer;
 const startRide = async (req, res) => {
     try {
         const id = req.params.id;

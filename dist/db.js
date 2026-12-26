@@ -248,6 +248,26 @@ const initDb = async () => {
     await run(`CREATE INDEX idx_rides_driver_ref ON rides (driver_ref)`, 'index rides.driver_ref');
     await run(`CREATE INDEX idx_rides_passenger_ref ON rides (passenger_ref)`, 'index rides.passenger_ref');
     await run(`CREATE INDEX idx_rides_status ON rides (status)`, 'index rides.status');
+    // Fare negotiation (inDrive-style): a passenger can propose a fare below
+    // final_fare; proposed_fare is null for ordinary, non-negotiated rides.
+    await run(`ALTER TABLE rides ADD COLUMN proposed_fare DECIMAL(12,2) NULL`, 'add rides.proposed_fare');
+    await run(`ALTER TABLE rides ADD COLUMN negotiation_status VARCHAR(20) NULL`, 'add rides.negotiation_status');
+    // ── ride_offers ──────────────────────────────────────────────────────────
+    // One row per driver response to a negotiated ride request - a ride can
+    // have many of these (every eligible driver can independently respond),
+    // which is why this can't just be columns on rides itself.
+    await run(`
+    CREATE TABLE IF NOT EXISTS ride_offers (
+      id VARCHAR(36) PRIMARY KEY,
+      ride_ref VARCHAR(36) NOT NULL,
+      driver_ref VARCHAR(255) NOT NULL,
+      type VARCHAR(20) NOT NULL,
+      amount DECIMAL(12,2) NOT NULL,
+      status VARCHAR(20) NOT NULL DEFAULT 'pending',
+      created_at DATETIME DEFAULT CURRENT_TIMESTAMP
+    );
+  `, 'create ride_offers');
+    await run(`CREATE INDEX idx_ride_offers_ride_ref ON ride_offers (ride_ref)`, 'index ride_offers.ride_ref');
     // ── payments ───────────────────────────────────────────────────────────────
     await run(`
     CREATE TABLE IF NOT EXISTS payments (
