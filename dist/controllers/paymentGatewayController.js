@@ -52,19 +52,71 @@ exports.initWalletTopup = initWalletTopup;
 // ever credits the wallet once per reference via
 // PaymentTransaction.markSettled's status-guarded UPDATE.
 const settleReference = async (reference) => {
-    const txn = await PaymentTransaction_1.default.findByReference(reference);
-    if (!txn)
-        return { found: false };
+    let txn = await PaymentTransaction_1.default.findByReference(reference);
+    let verified = null;
+    if (!txn) {
+        // No backend-initiated record exists - this is expected for the
+        // in-app Paystack checkout, which generates its own reference and
+        // talks to Paystack directly with the public key, skipping
+        // initWalletTopup entirely. Reconstruct the record from Paystack's
+        // own verified response rather than trusting anything the client
+        // claims: the amount, email, and driver_id all come from what
+        // Paystack itself recorded at charge time.
+        verified = await (0, paystack_1.verifyTransaction)(reference);
+        const metadata = verified.metadata || {};
+        if (metadata.purpose !== 'wallet_topup' || !metadata.driver_id) {
+            return { found: false };
+        }
+        const driver = await (0, walletController_1.resolveDriver)(String(metadata.driver_id));
+        if (!driver || !driver.id) {
+            return { found: false };
+        }
+        try {
+            txn = await new PaymentTransaction_1.default({
+                reference,
+                purpose: 'wallet_topup',
+                user_ref: driver.id,
+                email: verified.customer?.email || driver.email || '',
+                amount: (verified.amount || 0) / 100,
+            }).save();
+        }
+        catch (e) {
+            // Unique constraint race - a concurrent verify call (or the
+            // webhook) just inserted the same reference first.
+            txn = await PaymentTransaction_1.default.findByReference(reference);
+            if (!txn)
+                throw e;
+        }
+    }
     if (txn.status !== 'pending')
         return { found: true, txn, alreadySettled: true };
-    const verified = await (0, paystack_1.verifyTransaction)(reference);
-    const paystackSuccess = verified.status === 'success';
-    const settled = await PaymentTransaction_1.default.markSettled(reference, paystackSuccess ? 'success' : 'failed', JSON.stringify(verified));
-    if (settled && paystackSuccess) {
-        await (0, walletController_1.creditDriverWallet)(txn.user_ref, txn.amount, `Wallet top-up via Paystack (${reference})`, 'paystack');
+    verified = verified || await (0, paystack_1.verifyTransaction)(reference);
+    // Paystack's non-'success' statuses aren't all equivalent: 'abandoned',
+    // 'failed', and 'reversed' are genuinely terminal, but 'pending'/'queued'
+    // (common for bank transfer and USSD, which settle asynchronously) just
+    // mean "not finished yet". Treating those as a terminal failure was the
+    // actual bug here - it permanently marked a transaction 'failed' before
+    // Paystack had even finished confirming it, which also pulled it out of
+    // reconcilePendingPayments' `status = 'pending'` safety net forever,
+    // since a payment that later succeeds was never checked again.
+    if (verified.status === 'success') {
+        const settled = await PaymentTransaction_1.default.markSettled(reference, 'success', JSON.stringify(verified));
+        if (settled) {
+            await (0, walletController_1.creditDriverWallet)(txn.user_ref, txn.amount, `Wallet top-up via Paystack (${reference})`, 'paystack');
+        }
+        const finalTxn = await PaymentTransaction_1.default.findByReference(reference);
+        return { found: true, txn: finalTxn, alreadySettled: !settled };
     }
-    const finalTxn = await PaymentTransaction_1.default.findByReference(reference);
-    return { found: true, txn: finalTxn, alreadySettled: !settled };
+    const terminalFailureStatuses = ['failed', 'abandoned', 'reversed'];
+    if (terminalFailureStatuses.includes(verified.status)) {
+        await PaymentTransaction_1.default.markSettled(reference, 'failed', JSON.stringify(verified));
+        const finalTxn = await PaymentTransaction_1.default.findByReference(reference);
+        return { found: true, txn: finalTxn, alreadySettled: true };
+    }
+    // Still pending/queued/processing - leave it as 'pending' so the
+    // reconciler and any future verify call keep checking until Paystack
+    // actually resolves it one way or the other.
+    return { found: true, txn, alreadySettled: false };
 };
 exports.settleReference = settleReference;
 const verifyPayment = async (req, res) => {
